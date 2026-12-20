@@ -1,5 +1,56 @@
 # DreamAnimLogic -- the `.dal` compiler
 
+## Native execution points
+
+For Unreal, add `--executors` to a C++ compile to expose an instanced `DalExecutors.Instances` list.
+Declaring a named point in the logic also opts it in. Generate all the logic sharing
+`DalExecutor.h` into one Unreal module. Existing logic without either option keeps its former output.
+
+```text
+logic Gait;
+input Speed: float;
+state Rate: float;
+update(dt) {
+    executor Pace read(Speed) write(Rate) replaceable {
+        Rate = clamp(Speed / 160.0, 0.0, 1.4);
+    }
+    executor Observe read(Rate);
+}
+```
+
+Derive an inline UObject from `UDalExecutor` in user code. For this example set
+`Point = TEXT("Pace")`, `Order = EDalOrder::Replace`, `Reads = {TEXT("Speed")}` and
+`Writes = {TEXT("Rate")}` in its constructor. Select the class in the details list
+or call `DalExecutors.Register(Instance)` and `DalExecutors.Unregister(Instance)` on the game thread.
+
+```cpp
+FDalKernel UMyPace::MakeKernel() const
+{
+    const double Cap = MaxRate;
+    return [Cap](FDalExecutorFrame& Frame)
+    {
+        double Speed = 0;
+        return Frame.Read(TEXT("Speed"), Speed)
+            && Frame.Write(TEXT("Rate"), FMath::Clamp(Speed / 160.0, 0.0, Cap));
+    };
+}
+```
+
+Preparation snapshots enabled entries on the game thread. Capture parameters by value.
+An animation kernel can run on a worker, so avoid UObject access, shared mutable data
+and retaining the frame. Lower priorities run first, ties preserve list order.
+Each kernel must return true to commit its writes. An undeclared access, an invalid
+number or a missing replacement output discards that kernel's writes. The first successful
+replacement wins. Without one, the written DAL body runs. The interpreter and Python
+backend always use that body. Mirror any important portable behavior in the fallback.
+
+Fixed points include `BeforeSample`, `AfterSample`, `BeforeUpdate` and `AfterUpdate`.
+Actors also expose `BeforeFlush` before queued host calls are submitted. Editing a field
+there does not change previously captured call arguments. Fixed points and ordinary
+named points only run Before and After callbacks. Only a block explicitly marked
+`replaceable` can be replaced. Access is limited to permitted bool, int, float and
+double fields intersected with the executor's own lists.
+
 `.dal` (Dream Anim Logic) is a small logic language for animation and game logic. **One Python
 compiler, two backends**:
 
