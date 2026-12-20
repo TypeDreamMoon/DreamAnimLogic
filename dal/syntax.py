@@ -131,6 +131,15 @@ class AssignStmt(Stmt):
 
 
 @dataclass
+class ExecutorStmt(Stmt):
+    name: str
+    reads: list[str]
+    writes: list[str]
+    replaceable: bool
+    body: list[Stmt]
+
+
+@dataclass
 class IfStmt(Stmt):
     cond: Expr
     then: list[Stmt]

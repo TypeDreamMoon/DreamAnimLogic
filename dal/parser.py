@@ -605,6 +605,29 @@ class Parser:
 
     def parse_stmt(self) -> S.Stmt:
         t = self.tok
+        if t.text == "executor" and self.peek().kind == "IDENT":
+            self.advance()
+            label = self.ident("an executor point")
+            def fields(kind):
+                names = []
+                if self.tok.text == kind:
+                    self.advance()
+                    self.expect_op("(")
+                    while True:
+                        names.append(self.ident("an executor field").text)
+                        if not self.tok.is_op(","):
+                            break
+                        self.advance()
+                    self.expect_op(")")
+                return names
+            reads, writes = fields("read"), fields("write")
+            replaceable = self.tok.text == "replaceable"
+            if replaceable:
+                self.advance()
+            if self.tok.is_op(";"):
+                self.advance()
+                return S.ExecutorStmt(t.pos, label.text, reads, writes, replaceable, [])
+            return S.ExecutorStmt(t.pos, label.text, reads, writes, replaceable, self.parse_block())
         if t.is_kw("let") or t.is_kw("var"):
             return self.parse_let()
         if t.is_kw("if"):

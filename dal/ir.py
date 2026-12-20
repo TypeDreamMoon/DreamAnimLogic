@@ -247,6 +247,15 @@ class If(Stmt):
 
 
 @dataclass
+class Executor(If):
+    """The portable form is an unconditional fallback block. Native hosts may interpose."""
+    point: str
+    reads: list[str]
+    writes: list[str]
+    replaceable: bool
+
+
+@dataclass
 class While(Stmt):
     """while (cond) bound N { body }: the body runs while ``cond`` holds, at most ``bound`` times (a loop cannot run for ever)."""
     cond: Expr
