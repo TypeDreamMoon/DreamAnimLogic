@@ -248,7 +248,7 @@ class Evaluator:
                 for member in s.path[:-1]:
                     target = getattr(target, member)
                 setattr(target, s.path[-1], v)
-            elif k is ir.If:
+            elif k is ir.If or k is ir.Executor:
                 if self.ev(s.cond, env):
                     self.run_block(s.then, env)
                 else:

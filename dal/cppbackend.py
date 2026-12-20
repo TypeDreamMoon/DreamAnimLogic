@@ -91,6 +91,7 @@ class CppOptions:
     object_settings: tuple = ()                    # names of settings types an asset holds as Instanced UObjects: U<Name> (the object) + F<Name>Value (what the logic reads)
     native_structs: tuple = ()                     # "Name=FEngineType[=Header]": a struct that is an engine type with the same members (FFloatInterval); not declared
     channel_defaults: tuple = ()                   # "Struct.Member=Channel,Channel": the default of a channel_set member of a settings type (the constructor of the original sets it)
+    executors: bool = False
 
 
 KIND_PARENT = {
@@ -813,6 +814,8 @@ class CppGen:
         self.m = module
         self.o = options
         self.ex = CppExprGen(module)
+        self.executors = options.executors or any(
+            isinstance(s, ir.Executor) for _label, body in module.bodies() for s in ir.walk_stmts(body))
         self.loops = 0                    # `while` loops generated so far (their counters are numbered)
         self.cls = "U" + module.name
         self.api = (options.module_api + " ") if options.module_api else ""
@@ -928,6 +931,26 @@ class CppGen:
         out += [self.cmd_arg(a) for a in sent if not (isinstance(a, ir.Lit) and a.ty is NONE_T)]
         return out
 
+    def executor_call(self, point, order, dt, decl=None):
+        fields = []
+        for group in (self.m.inputs, self.m.states, self.m.params):
+            for field in group:
+                if field.ty not in (FLOAT, DOUBLE, INT, BOOL):
+                    continue
+                name = field.name
+                read = decl is None or name in decl.reads
+                write = (group is self.m.states or (group is self.m.inputs and point == "AfterSample")) if decl is None else name in decl.writes
+                if read or write:
+                    fields.append(f'{{TEXT("{name}"), {name}, {str(read).lower()}, {str(write).lower()}}}')
+        key = f'TEXT("{point}")'
+        return f'DalExecutors.Run({key}, EDalOrder::{order}, {dt}, {{{", ".join(fields)}}})'
+
+    def executor_stage(self, point, dt):
+        if not self.executors:
+            return []
+        return [f'{T}if (DalExecutors.Has(TEXT("{point}")))', f'{T}{{',
+                *(f'{T}{T}{self.executor_call(point, order, dt)};' for order in ("Before", "After")), f'{T}}}']
+
     def stmts(self, body: list[ir.Stmt], depth: int) -> list[str]:
         pad = T * depth
         out: list[str] = []
@@ -947,6 +970,16 @@ class CppGen:
                     out.append(f"{pad}{unparen(self.ex.x(s.expr))};")
             elif isinstance(s, ir.AssignField):
                 out.append(f"{pad}{s.name}{''.join('.' + m for m in s.path)} = {to_member(unparen(self.ex.x(s.value)), s.value.ty)};")
+            elif isinstance(s, ir.Executor):
+                def run(order):
+                    return self.executor_call(s.point, order, "Dal_DeltaSeconds", s)
+                has = f'DalExecutors.Has(TEXT("{s.point}"))'
+                out.append(f'{pad}if ({has}) {{ {run("Before")}; }}')
+                if s.replaceable:
+                    out.append(f'{pad}if (!{has} || !{run("Replace")})')
+                if s.then:
+                    out.extend([pad + "{", *self.stmts(s.then, depth + 1), pad + "}"])
+                out.append(f'{pad}if ({has}) {{ {run("After")}; }}')
             elif isinstance(s, ir.If):
                 out.extend(self.if_chain(s, depth))
             elif isinstance(s, ir.Return):
@@ -977,7 +1010,7 @@ class CppGen:
         out.append(f"{pad}}}")
         cur = s
         while cur.orelse:
-            if len(cur.orelse) == 1 and isinstance(cur.orelse[0], ir.If):
+            if len(cur.orelse) == 1 and type(cur.orelse[0]) is ir.If:
                 cur = cur.orelse[0]
                 out.append(f"{pad}else if ({unparen(self.ex.x(cur.cond))})")
                 out.append(f"{pad}{{")
@@ -1179,6 +1212,7 @@ class CppGen:
                     body.append(f"[[maybe_unused]] const float {u.dt_name} = Dal_DeltaSeconds;")
                 body.extend(self.stmts(u.body, 0))
             if cmds and self.post_flush:
+                body += [line.removeprefix(T) for line in self.executor_stage("BeforeFlush", "Dal_DeltaSeconds")]
                 body.append("DalFlushCommands();")
             out.append(Method("void", "DalPostUpdate", "", body or ["// (no post_update block)"], access="public",
                               doc="Game thread, after the animation graph updated: the post_update block" + (", then the commands of the frame run." if self.post_flush else ".")))
@@ -1335,18 +1369,25 @@ class CppGen:
             rp.append(f"{T}DalBindHost();")
         if any(q.startswith("target_") for q in self.queries):
             rp.append(f"{T}bDalTargetsFresh = false;")
+        if self.executors:
+            rp.append(f"{T}DalExecutors.Prepare();")
+        rp += self.executor_stage("BeforeSample", "DeltaTime")
         rp.append(f"{T}DalSampleInputs({'Phase' if self.consume_only is not None else ''});")
+        rp += self.executor_stage("AfterSample", "DeltaTime")
         if self.has_events:
             if self.m.slot_events:
                 rp.append(f"{T}DalTakeEvents();                                  // slot_events: what was raised since the slot before is handled in this one")
             else:
                 rp += [f"{T}if (Phase == 0)", f"{T}{{", f"{T}{T}DalTakeEvents();", f"{T}}}"]
         rp.append(f"{T}Dal_DeltaSeconds = DeltaTime;")
+        rp += self.executor_stage("BeforeUpdate", "DeltaTime")
         rp += [f"{T}switch (Phase)", f"{T}{{"]
         for i, slot in enumerate(self.slots):
             rp += [f"{T}case {i}:", f"{T}{T}DalUpdate_{camel(slot)}(DeltaTime);", f"{T}{T}break;"]
         rp += [f"{T}default:", f"{T}{T}break;", f"{T}}}"]
+        rp += self.executor_stage("AfterUpdate", "DeltaTime")
         if self.has_cmds:
+            rp += self.executor_stage("BeforeFlush", "DeltaTime")
             rp.append(f"{T}DalFlushCommands();")
         rp.append("}")
         blocks.append(rp)
@@ -2332,6 +2373,8 @@ class CppGen:
         L.append("")
         L.append('#include "CoreMinimal.h"')
         L.append(f'#include "{self.parent_include}"')
+        if self.executors:
+            L.append('#include "DalExecutor.h"')
         if m.linked is not None:
             L.append(f'#include "{m.linked.parent}.h"')
         if self.hosth:
@@ -2436,6 +2479,9 @@ class CppGen:
         L.append(f"{T}GENERATED_BODY()")
         L.append("")
         L.append("public:")
+        if self.executors:
+            L.append(f'{T}UPROPERTY(EditAnywhere, Category = "DAL|Executors")')
+            L.append(f'{T}FDalExecutorList DalExecutors;')
         if self.actor:
             L.append(f"{T}{self.cls}();")
             L.append("")
@@ -2928,12 +2974,19 @@ class CppGen:
                     tick.append(f"{T}bDalTargetsFresh = false;")
                 if self.bind_anim or self.bind_input:
                     tick.append(f"{T}DalBindHost();")
+                if self.executors:
+                    tick.append(f"{T}DalExecutors.Prepare();")
+                tick += self.executor_stage("BeforeSample", "DeltaTime")
                 tick.append(f"{T}DalSampleInputs();")
+                tick += self.executor_stage("AfterSample", "DeltaTime")
                 if self.has_events:
                     tick.append(f"{T}DalTakeEvents();")
                 tick.append(f"{T}Dal_DeltaSeconds = DeltaTime;")
+                tick += self.executor_stage("BeforeUpdate", "DeltaTime")
                 tick.append(f"{T}DalUpdate(DeltaTime);")
+                tick += self.executor_stage("AfterUpdate", "DeltaTime")
                 if self.has_cmds:
+                    tick += self.executor_stage("BeforeFlush", "DeltaTime")
                     tick.append(f"{T}DalFlushCommands();")
                 tick.append("}")
                 blocks.append(tick)
@@ -2958,6 +3011,8 @@ class CppGen:
                 blocks.append(bp)
             upd = [f"void {cls}::NativeUpdateAnimation(const float DeltaSeconds)", "{",
                    f"{T}Super::NativeUpdateAnimation(DeltaSeconds);", ""]
+            if self.executors:
+                upd.append(f"{T}DalExecutors.Prepare();")
             if m.linked is not None:
                 upd += [f"{T}if (!Parent.IsValid())", f"{T}{{", f"{T}{T}DalResolveParent();", f"{T}}}", ""]
             if traffic:
@@ -2968,8 +3023,11 @@ class CppGen:
                     upd.append(f"{T}// Game thread: run what the previous update asked for, gather the host values and the events;")
                     upd.append(f"{T}// the worker thread only reads this object.")
                     if self.has_cmds:
+                        upd += self.executor_stage("BeforeFlush", "DeltaSeconds")
                         upd.append(f"{T}DalFlushCommands();")
+                upd += self.executor_stage("BeforeSample", "DeltaSeconds")
                 upd.append(f"{T}DalSampleInputs();")
+                upd += self.executor_stage("AfterSample", "DeltaSeconds")
                 if self.queue_target:
                     upd.append(f"{T}DalDrainPeerCalls();")
                     if self.game_thread_flush:                          # the commands of what other logics asked of this one run now: the graph updates next
@@ -2978,7 +3036,9 @@ class CppGen:
                     upd.append(f"{T}DalTakeEvents();")
             else:
                 upd.append(f"{T}// Game thread: gather the host values; the worker thread only reads this object.")
+                upd += self.executor_stage("BeforeSample", "DeltaSeconds")
                 upd.append(f"{T}DalSampleInputs();")
+                upd += self.executor_stage("AfterSample", "DeltaSeconds")
                 if self.queue_target:
                     upd.append(f"{T}DalDrainPeerCalls();")
             upd.append("}")
@@ -2996,7 +3056,10 @@ class CppGen:
                 # graph update that follows has to see it); the drain in NativeUpdateAnimation takes what was asked earlier.  The calls are the logic's own methods, which
                 # a worker thread may run: this function runs them before the update, on the thread of the update.
                 tsu += [f"{T}DalDrainPeerCalls();", ""]
-            tsu += [f"{T}Dal_DeltaSeconds = DeltaSeconds;", f"{T}DalUpdate(DeltaSeconds);"]
+            tsu.append(f"{T}Dal_DeltaSeconds = DeltaSeconds;")
+            tsu += self.executor_stage("BeforeUpdate", "DeltaSeconds")
+            tsu.append(f"{T}DalUpdate(DeltaSeconds);")
+            tsu += self.executor_stage("AfterUpdate", "DeltaSeconds")
             if self.game_thread_flush:
                 tsu += self.game_thread_flush_lines()
             tsu.append("}")
@@ -3478,6 +3541,8 @@ def _generate_cpp(module: ir.Module, options: CppOptions) -> dict[str, str]:
     for lib in module.libs:
         files.update(g.lib_files(lib.key, lib.stem, lib.filename, lib.sha256))
     files["DalMath.h"] = read("DalMath.h")
+    if g.executors and not module.is_library:
+        files["DalExecutor.h"] = read("DalExecutor.h").replace("@API@", g.api)
     if g.uses_data:
         files["DalData.h"] = read("DalData.h")
     if g.hosth:

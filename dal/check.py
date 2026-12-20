@@ -199,6 +199,7 @@ class Checker:
         self.fn_pos: dict[str, Pos] = {}
         self.const_defs: dict[str, ir.ConstDef] = {}
         self.pending_consts: set[str] = set()
+        self.executor_names: set[str] = set()
         self.reserved = all_reserved_names()
         self.later: dict[str, str] = {}   # declared variables, for better messages in constant expressions
         self.later_fns: set[str] = set()  # functions declared later in the file
@@ -1391,6 +1392,34 @@ class Checker:
         return out
 
     def stmt(self, s: S.Stmt, sc: Scope) -> ir.Stmt | None:
+        if isinstance(s, S.ExecutorStmt):
+            if sc.ctx != "update" or self.module.is_library:
+                self.err("DAL5070", "executor points belong in an update block", s.pos)
+            if s.name.casefold() in self.executor_names or s.name.casefold() in {
+                    "none", "beforesample", "aftersample", "beforeupdate", "afterupdate", "beforeflush"}:
+                self.err("DAL5071", f"duplicate or reserved executor point '{s.name}'", s.pos)
+            self.executor_names.add(s.name.casefold())
+            for fields in (s.reads, s.writes):
+                if len(fields) != len(set(fields)):
+                    self.err("DAL5072", "duplicate executor field", s.pos)
+                for name in fields:
+                    sym = self.globals.get(name)
+                    kinds = ("state",) if fields is s.writes else ("state", "input", "param")
+                    if (not sym or sym.kind not in kinds or sc.lookup(name) is not None or
+                            self.var_type(sym.kind, name) not in (FLOAT, DOUBLE, BOOL, INT)):
+                        self.err("DAL5072", f"invalid executor field '{name}': read scalar inputs, params or states; write scalar states", s.pos)
+            if s.replaceable and (not s.body or not s.writes):
+                self.err("DAL5073", "a replaceable point requires outputs and a fallback body", s.pos)
+            body = self.block(s.body, sc)
+            if s.replaceable:
+                for step in ir.walk_stmts(body):
+                    if (isinstance(step, ir.Assign) and
+                            (step.kind == "state" and step.name not in s.writes or
+                             step.kind == "local" and sc.lookup(step.name) is not None) or
+                            not isinstance(step, (ir.If, ir.Let, ir.Assign)) or isinstance(step, ir.Executor)):
+                        self.err("DAL5074", "replaceable blocks may only compute the declared outputs", s.pos)
+                        break
+            return ir.Executor(ir.Lit(BOOL, True), body, [], s.name, s.reads, s.writes, s.replaceable)
         if isinstance(s, S.LetStmt):
             return self.let_stmt(s, sc)
         if isinstance(s, S.AssignStmt):
